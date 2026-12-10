@@ -111,6 +111,14 @@ RULES:
 """
 
 
+def _strip_fences(text: str) -> str:
+    t = text.strip()
+    if t.startswith("```"):
+        t = re.sub(r"^```(?:json)?\s*", "", t)
+        t = re.sub(r"\s*```$", "", t)
+    return t
+
+
 async def _call_groq(model: str, user_prompt: str, api_key: str) -> Dict[str, Any]:
     async with httpx.AsyncClient(timeout=3.5) as client:
         resp = await client.post(
@@ -128,7 +136,7 @@ async def _call_groq(model: str, user_prompt: str, api_key: str) -> Dict[str, An
         )
         resp.raise_for_status()
         content = resp.json()["choices"][0]["message"]["content"]
-        return json.loads(content)
+        return json.loads(_strip_fences(content))
 
 
 async def _call_gemini(model: str, user_prompt: str, api_key: str) -> Dict[str, Any]:
@@ -142,7 +150,7 @@ async def _call_gemini(model: str, user_prompt: str, api_key: str) -> Dict[str, 
             temperature=0.0,
         ),
     )
-    return json.loads(resp.text)
+    return json.loads(_strip_fences(resp.text))
 
 
 async def _compile_batch(uncached_rules: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -189,12 +197,14 @@ def _normalize_ast(node: Any) -> Any:
             f = node["fact"]
             if f == "f.mins_since_beneficiary_add":
                 node["fact"] = "counterparty.mins_since_beneficiary_add"
-            elif f in ("f.senders_to_cp_15m", "f.senders_15m"):
+            elif f in ("f.senders_to_cp_15m", "f.senders_15m", "f.cp_senders_15m"):
                 node["fact"] = "f.senders_15m"
             elif f in ("f.senders_to_cp_30m", "f.senders_30m"):
                 node["fact"] = "f.cp_senders_30m"
-            elif f == "f.senders_60m":
+            elif f in ("f.senders_60m", "f.cp_senders_60m"):
                 node["fact"] = "f.senders_to_cp_60m"
+            elif f in ("f.reset_method", "f.last_password_reset_method", "f.password_reset_method"):
+                node["fact"] = "f.last_reset_method"
             elif f == "f.out_cnt_10m":
                 node["fact"] = "f.out_count_10m"
             elif f == "f.card_small_10m":
