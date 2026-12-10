@@ -104,11 +104,7 @@ RULES:
 - "home district" / "usual city or district" is ALWAYS `event.customer.home_geo` (NEVER `event.geo`).
 - "is none of these: ..." is ALWAYS `not_in` with an array of values.
 - "X or less" / "no more than X" is `lte`; "X or more" / "at least X" is `gte`.
-- LITERAL TYPES (CRITICAL): NEVER coerce or "correct" a value's type to match the fact's type.
-  - When the text says "the number X" (e.g. "whether the payee is new equals the number 1"), `value` MUST be the JSON integer `1`, NEVER boolean `true`.
-    Example: "whether the payee is new equals the number 1" -> {"fact": "counterparty.is_new", "op": "eq", "value": 1}
-  - When the text says 'the string "X"' (e.g. 'the amount equals the string "5000"'), `value` MUST be the JSON string `"5000"`, NEVER integer `5000`.
-    Example: 'the amount equals the string "5000"' -> {"fact": "event.amount", "op": "eq", "value": "5000"}
+- LITERAL TYPES: Keep booleans as true/false, numbers as integers, strings as strings. Only use an integer/string if the text explicitly says "the number X" or 'the string "X"'.
 - If a rule mentions a concept NOT in the keyword table, use "f.unknown_<slug>" as the fact name so it evaluates as missing.
 - "freeze" is true ONLY on DECLINE rules that say "freeze the account", otherwise false.
 - "stop" is true if "don't check any further rules", false if "keep checking the rest".
@@ -199,6 +195,10 @@ def _normalize_ast(node: Any) -> Any:
                 node["fact"] = "f.cp_senders_30m"
             elif f == "f.senders_60m":
                 node["fact"] = "f.senders_to_cp_60m"
+            elif f == "f.out_cnt_10m":
+                node["fact"] = "f.out_count_10m"
+            elif f == "f.card_small_10m":
+                node["fact"] = "f.small_card_10m"
             elif f.startswith("counterparty.") and f not in {
                 "counterparty.is_new",
                 "counterparty.first_seen_days",
