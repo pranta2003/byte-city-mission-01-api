@@ -43,6 +43,7 @@ class SessionState:
 
 
 SESSIONS: Dict[str, SessionState] = {}
+_COMPLETED_SESSIONS: List[str] = []
 _SESSIONS_LOCK = asyncio.Lock()
 
 
@@ -176,6 +177,16 @@ async def _execute_event(session: SessionState, event: Dict[str, Any]) -> Tuple[
                     session.confirmed_fraud_payees.add(cp_acc)
                     break
         session.history.append(event)
+        return 200, ACK_BODY
+
+    if etype == "SESSION_END":
+        session.history.append(event)
+        async with _SESSIONS_LOCK:
+            if session.session_id not in _COMPLETED_SESSIONS:
+                _COMPLETED_SESSIONS.append(session.session_id)
+            while len(_COMPLETED_SESSIONS) > 300:
+                old_sid = _COMPLETED_SESSIONS.pop(0)
+                SESSIONS.pop(old_sid, None)
         return 200, ACK_BODY
 
     if etype not in MONEY_TYPES:
