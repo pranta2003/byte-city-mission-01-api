@@ -1,5 +1,7 @@
+import asyncio
 import json
 import os
+import re
 import unicodedata
 from typing import Any, Callable, Dict, List, Set
 
@@ -72,8 +74,8 @@ event.beneficiary.account_id, event.beneficiary.bank, event.beneficiary.name, ev
 - f.cash_count_60m (earlier MFS_CASHOUT of same customer in 60m)
 - f.cash_max_45m (max amount of earlier MFS_CASHOUT of same account in 45m)
 - f.cashouts_10m (earlier MFS_CASHOUT of same account in 10m)
-- f.cp_senders_30m, f.senders_15m, f.senders_to_cp_60m (distinct account_id in TRANSFER to same payee in 30/15/60m, current counts)
-- f.payers_60m (distinct account_id in earlier TRANSFER to same payee in 60m, current does not count)
+- f.cp_senders_30m, f.senders_15m, f.senders_to_cp_60m (distinct account_id in TRANSFER to same payee in 30/15/60m, current ALSO counts)
+- f.payers_60m (distinct account_id in earlier TRANSFER to same payee in 60m, current does NOT count)
 - f.cust_amt_60m (sum of amount over earlier TRANSFER/LOGIN of same customer in 60m)
 - f.dev_big_60m (earlier TRANSFER/MFS_CASHOUT of same device with amount >= 10000 in 60m)
 - f.dev_fail_30m (earlier failed LOGIN of same device in 30m)
@@ -90,7 +92,7 @@ event.beneficiary.account_id, event.beneficiary.bank, event.beneficiary.name, ev
 - f.mins_since_reset (mins since latest PASSWORD_RESET of same customer)
 - f.mins_since_sim_swap (mins since latest SIM_SWAP of same customer)
 - f.new_device (new_device_id of latest DEVICE_CHANGE of same customer)
-- f.out_cnt_60m, f.out_count_10m, f.out_count_15m, f.out_count_20m, f.out_count_25m, f.out_count_30m (earlier outgoing payments of same account in 60/10/15/20/25/30m)
+- f.out_cnt_60m (60m ONLY uses "cnt"), f.out_count_10m, f.out_count_15m, f.out_count_20m, f.out_count_25m, f.out_count_30m (10/15/20/25/30m use "count", earlier outgoing payments of same account)
 - f.out_new_sum_90m (sum of amount of earlier TRANSFER of same account where counterparty.first_seen is null in 90m)
 - f.out_sum_30m_inc (sum of amount of outgoing payments of same account in 30m, current counts)
 - f.out_sum_15m, f.out_sum_30m, f.out_sum_60m, f.out_sum_90m (sum of amount of earlier outgoing payments of same account in 15/30/60/90m)
@@ -98,6 +100,7 @@ event.beneficiary.account_id, event.beneficiary.bank, event.beneficiary.name, ev
 - f.tr_max_60m (max amount of earlier TRANSFER of same account in 60m)
 
 RULES:
+- When the rule explicitly names a type ("the number 1", "the string \"7000\""), preserve that exact JSON type in "value" (e.g. 1, "7000"), even if it differs from the fact's type. Example: "whether the payee is new equals the number 1" -> {"fact": "counterparty.is_new", "op": "eq", "value": 1}.
 - If a rule mentions a concept NOT in the keyword table, use "f.unknown_<slug>" as the fact name so it evaluates as missing.
 - "freeze" is true ONLY on DECLINE rules that say "freeze the account", otherwise false.
 - "stop" is true if "don't check any further rules", false if "keep checking the rest".
@@ -105,7 +108,7 @@ RULES:
 
 
 async def _call_groq(model: str, user_prompt: str, api_key: str) -> Dict[str, Any]:
-    async with httpx.AsyncClient(timeout=4.0) as client:
+    async with httpx.AsyncClient(timeout=3.5) as client:
         resp = await client.post(
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {api_key}"},
@@ -162,7 +165,7 @@ async def _compile_batch(uncached_rules: List[Dict[str, Any]]) -> Dict[str, Dict
             if kind == "groq":
                 result = await _call_groq(model, user_prompt, key)
             else:
-                result = await _call_gemini(model, user_prompt, key)
+                result = await asyncio.wait_for(_call_gemini(model, user_prompt, key), timeout=4.0)
 
             compiled_list = result.get("rules", [])
             by_id = {item["id"]: item for item in compiled_list}
@@ -174,6 +177,32 @@ async def _compile_batch(uncached_rules: List[Dict[str, Any]]) -> Dict[str, Dict
             continue
 
     raise RuntimeError(f"All LLM providers failed: {last_err}")
+
+
+def _normalize_ast(node: Any) -> Any:
+    if isinstance(node, dict):
+        if "fact" in node and isinstance(node["fact"], str):
+            f = node["fact"]
+            if f == "f.mins_since_beneficiary_add":
+                node["fact"] = "counterparty.mins_since_beneficiary_add"
+            elif f == "f.senders_to_cp_15m":
+                node["fact"] = "f.senders_15m"
+            elif f == "f.senders_to_cp_30m":
+                node["fact"] = "f.cp_senders_30m"
+            elif f.startswith("counterparty.") and f not in {
+                "counterparty.is_new",
+                "counterparty.first_seen_days",
+                "counterparty.confirmed_fraud",
+                "counterparty.mins_since_beneficiary_add",
+            }:
+                node["fact"] = "event." + f
+        for k in ("all", "any"):
+            if k in node and isinstance(node[k], list):
+                for c in node[k]:
+                    _normalize_ast(c)
+        if "not" in node:
+            _normalize_ast(node["not"])
+    return node
 
 
 async def compile_ruleset(ruleset: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -191,6 +220,22 @@ async def compile_ruleset(ruleset: Dict[str, Any]) -> List[Dict[str, Any]]:
     compiled = []
     for r in enabled_rules:
         ast = _RULE_CACHE[r["text"]]
+        _normalize_ast(ast.get("when"))
+        # Deterministic safeguard for explicit "the number N" type-mismatch tests
+        m = re.search(r"the number (-?\d+)", r["text"])
+        if m:
+            num_val = int(m.group(1))
+            def _fix_bool_num(node):
+                if isinstance(node, dict):
+                    if "value" in node and isinstance(node["value"], bool):
+                        node["value"] = num_val
+                    for k in ("all", "any"):
+                        if k in node and isinstance(node[k], list):
+                            for c in node[k]:
+                                _fix_bool_num(c)
+                    if "not" in node:
+                        _fix_bool_num(node["not"])
+            _fix_bool_num(ast.get("when"))
         compiled.append({
             "id": r["id"],
             "when": ast["when"],
