@@ -11,6 +11,7 @@ from google.genai import types
 
 # In-memory cache: rule["text"] -> compiled AST dict
 _RULE_CACHE: Dict[str, Dict[str, Any]] = {}
+_INFLIGHT: Dict[str, asyncio.Future] = {}
 
 SYSTEM_PROMPT = """You are a compiler for the Byte City Bank "Night Watch" fraud rule language.
 Convert EACH given English fraud rule into an exact JSON AST.
@@ -100,7 +101,11 @@ event.beneficiary.account_id, event.beneficiary.bank, event.beneficiary.name, ev
 - f.tr_max_60m (max amount of earlier TRANSFER of same account in 60m)
 
 RULES:
-- When the rule explicitly names a type ("the number 1", "the string \"7000\""), preserve that exact JSON type in "value" (e.g. 1, "7000"), even if it differs from the fact's type. Example: "whether the payee is new equals the number 1" -> {"fact": "counterparty.is_new", "op": "eq", "value": 1}.
+- LITERAL TYPES (CRITICAL): NEVER coerce or "correct" a value's type to match the fact's type.
+  - When the text says "the number X" (e.g. "whether the payee is new equals the number 1"), `value` MUST be the JSON integer `1`, NEVER boolean `true`.
+    Example: "whether the payee is new equals the number 1" -> {"fact": "counterparty.is_new", "op": "eq", "value": 1}
+  - When the text says 'the string "X"' (e.g. 'the amount equals the string "5000"'), `value` MUST be the JSON string `"5000"`, NEVER integer `5000`.
+    Example: 'the amount equals the string "5000"' -> {"fact": "event.amount", "op": "eq", "value": "5000"}
 - If a rule mentions a concept NOT in the keyword table, use "f.unknown_<slug>" as the fact name so it evaluates as missing.
 - "freeze" is true ONLY on DECLINE rules that say "freeze the account", otherwise false.
 - "stop" is true if "don't check any further rules", false if "keep checking the rest".
@@ -213,9 +218,38 @@ async def compile_ruleset(ruleset: Dict[str, Any]) -> List[Dict[str, Any]]:
 
     uncached = [r for r in enabled_rules if r["text"] not in _RULE_CACHE]
     if uncached:
-        by_id = await _compile_batch(uncached)
+        # Single-flight deduplication per unique rule text
+        to_compile = []
+        wait_futures = []
+        loop = asyncio.get_running_loop()
         for r in uncached:
-            _RULE_CACHE[r["text"]] = by_id[r["id"]]
+            t = r["text"]
+            if t in _INFLIGHT:
+                wait_futures.append(_INFLIGHT[t])
+            elif t not in _RULE_CACHE:
+                fut = loop.create_future()
+                _INFLIGHT[t] = fut
+                to_compile.append((r, fut))
+
+        if to_compile:
+            try:
+                by_id = await _compile_batch([r for r, _ in to_compile])
+                for r, fut in to_compile:
+                    ast = by_id[r["id"]]
+                    _RULE_CACHE[r["text"]] = ast
+                    if not fut.done():
+                        fut.set_result(ast)
+            except Exception as e:
+                for _, fut in to_compile:
+                    if not fut.done():
+                        fut.set_exception(e)
+                raise
+            finally:
+                for r, _ in to_compile:
+                    _INFLIGHT.pop(r["text"], None)
+
+        if wait_futures:
+            await asyncio.gather(*wait_futures)
 
     compiled = []
     for r in enabled_rules:
