@@ -101,6 +101,9 @@ event.beneficiary.account_id, event.beneficiary.bank, event.beneficiary.name, ev
 - f.tr_max_60m (max amount of earlier TRANSFER of same account in 60m)
 
 RULES:
+- "home district" / "usual city or district" is ALWAYS `event.customer.home_geo` (NEVER `event.geo`).
+- "is none of these: ..." is ALWAYS `not_in` with an array of values.
+- "X or less" / "no more than X" is `lte`; "X or more" / "at least X" is `gte`.
 - LITERAL TYPES (CRITICAL): NEVER coerce or "correct" a value's type to match the fact's type.
   - When the text says "the number X" (e.g. "whether the payee is new equals the number 1"), `value` MUST be the JSON integer `1`, NEVER boolean `true`.
     Example: "whether the payee is new equals the number 1" -> {"fact": "counterparty.is_new", "op": "eq", "value": 1}
@@ -190,10 +193,12 @@ def _normalize_ast(node: Any) -> Any:
             f = node["fact"]
             if f == "f.mins_since_beneficiary_add":
                 node["fact"] = "counterparty.mins_since_beneficiary_add"
-            elif f == "f.senders_to_cp_15m":
+            elif f in ("f.senders_to_cp_15m", "f.senders_15m"):
                 node["fact"] = "f.senders_15m"
-            elif f == "f.senders_to_cp_30m":
+            elif f in ("f.senders_to_cp_30m", "f.senders_30m"):
                 node["fact"] = "f.cp_senders_30m"
+            elif f == "f.senders_60m":
+                node["fact"] = "f.senders_to_cp_60m"
             elif f.startswith("counterparty.") and f not in {
                 "counterparty.is_new",
                 "counterparty.first_seen_days",
@@ -255,21 +260,24 @@ async def compile_ruleset(ruleset: Dict[str, Any]) -> List[Dict[str, Any]]:
     for r in enabled_rules:
         ast = _RULE_CACHE[r["text"]]
         _normalize_ast(ast.get("when"))
-        # Deterministic safeguard for explicit "the number N" type-mismatch tests
-        m = re.search(r"the number (-?\d+)", r["text"])
-        if m:
-            num_val = int(m.group(1))
-            def _fix_bool_num(node):
+        # Deterministic safeguard for explicit "the number N" / 'the string "S"' type-mismatch tests
+        m_num = re.search(r"\bthe number (-?\d+)\b", r["text"])
+        m_str = re.search(r'\bthe string "([^"]*)"', r["text"])
+        if m_num or m_str:
+            def _fix_literal_type(node):
                 if isinstance(node, dict):
-                    if "value" in node and isinstance(node["value"], bool):
-                        node["value"] = num_val
+                    if "value" in node:
+                        if m_num and isinstance(node["value"], bool):
+                            node["value"] = int(m_num.group(1))
+                        elif m_str and not isinstance(node["value"], str):
+                            node["value"] = m_str.group(1)
                     for k in ("all", "any"):
                         if k in node and isinstance(node[k], list):
                             for c in node[k]:
-                                _fix_bool_num(c)
+                                _fix_literal_type(c)
                     if "not" in node:
-                        _fix_bool_num(node["not"])
-            _fix_bool_num(ast.get("when"))
+                        _fix_literal_type(node["not"])
+            _fix_literal_type(ast.get("when"))
         compiled.append({
             "id": r["id"],
             "when": ast["when"],

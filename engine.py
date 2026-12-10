@@ -90,11 +90,15 @@ async def process_event(event: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         if seq < session.next_seq:
             return 409, {"error": "STALE_SEQ"}
 
-        # 3. Out-of-order wait
+        # 3. Out-of-order wait (reset deadline whenever next_seq advances)
         if seq > session.next_seq:
             timeout_sec = session.gap_timeout_ms / 1000.0
+            last_seen_seq = session.next_seq
             deadline = asyncio.get_event_loop().time() + timeout_sec
             while seq > session.next_seq:
+                if session.next_seq != last_seen_seq:
+                    last_seen_seq = session.next_seq
+                    deadline = asyncio.get_event_loop().time() + timeout_sec
                 remaining = deadline - asyncio.get_event_loop().time()
                 if remaining <= 0:
                     session.next_seq = seq
@@ -102,6 +106,10 @@ async def process_event(event: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
                 try:
                     await asyncio.wait_for(session.cond.wait(), timeout=remaining)
                 except asyncio.TimeoutError:
+                    if session.next_seq != last_seen_seq:
+                        last_seen_seq = session.next_seq
+                        deadline = asyncio.get_event_loop().time() + timeout_sec
+                        continue
                     if seq > session.next_seq:
                         session.next_seq = seq
                     break
