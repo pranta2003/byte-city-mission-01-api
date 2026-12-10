@@ -103,6 +103,7 @@ event.beneficiary.account_id, event.beneficiary.bank, event.beneficiary.name, ev
 RULES:
 - "home district" / "usual city or district" is ALWAYS `event.customer.home_geo` (NEVER `event.geo`).
 - "is none of these: ..." is ALWAYS `not_in` with an array of values.
+- Whenever a rule says "it is not the case that ...", ALWAYS emit `{"not": ...}` — NEVER simplify it to `neq` or `not_in`.
 - "X or less" / "no more than X" is `lte`; "X or more" / "at least X" is `gte`.
 - LITERAL TYPES: Keep booleans as true/false, numbers as integers, strings as strings. Only use an integer/string if the text explicitly says "the number X" or 'the string "X"'.
 - If a rule mentions a concept NOT in the keyword table, use "f.unknown_<slug>" as the fact name so it evaluates as missing.
@@ -209,6 +210,8 @@ def _normalize_ast(node: Any) -> Any:
                 node["fact"] = "f.out_count_10m"
             elif f == "f.card_small_10m":
                 node["fact"] = "f.small_card_10m"
+            elif f.startswith(("merchant.", "customer.", "beneficiary.")):
+                node["fact"] = "event." + f
             elif f.startswith("counterparty.") and f not in {
                 "counterparty.is_new",
                 "counterparty.first_seen_days",
