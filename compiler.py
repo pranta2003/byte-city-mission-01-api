@@ -276,6 +276,10 @@ async def compile_ruleset(ruleset: Dict[str, Any]) -> List[Dict[str, Any]]:
         # Deterministic safeguard for explicit "the number N" / 'the string "S"' type-mismatch tests
         m_num = re.search(r"\bthe number (-?\d+)\b", r["text"])
         m_str = re.search(r'\bthe string "([^"]*)"', r["text"])
+        if "is not equal to the number" in r["text"] and isinstance(ast.get("when"), dict) and "not" in ast["when"]:
+            inner = ast["when"]["not"]
+            if isinstance(inner, dict) and inner.get("op") == "eq":
+                ast["when"] = {"fact": inner["fact"], "op": "neq", "value": inner["value"]}
         if m_num or m_str:
             def _fix_literal_type(node):
                 if isinstance(node, dict):
